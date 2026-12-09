@@ -1,0 +1,17 @@
+# Gizli değerler asla depoya girmez
+.env
+.env.*
+*.pem
+*.key
+
+# Geri yükleme sırasında açılan dökümler (yalnızca .sql.gz commit edilir)
+*.sql
+*.tmp
+ozet.yeni.json
+sayilar.tsv
+
+# Editör / işletim sistemi
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

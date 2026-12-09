@@ -1,0 +1,174 @@
+name: Yedek
+
+on:
+  schedule:
+    - cron: "37 0 * * 0" # Pazar 00:37 UTC = 03:37 TR
+  workflow_dispatch:
+    inputs:
+      dususe_izin_ver:
+        description: "Satır sayısı düşüşünü bilerek kabul et (ör. bilinçli temizlikten sonra)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: yedek
+  cancel-in-progress: false
+
+env:
+  TABLOLAR: "fps_bildirimleri istek_sinirlari oyun_istekleri tahmin_oylari tetikler"
+  # istek_sinirlari bir hız sınırı tablosu; doğal olarak boşalabildiği için düşüş kontrolüne girmez.
+  KONTROL_DISI: "istek_sinirlari"
+  # Düşüş hata sayılır: önceki > 0 iken 0'a inerse, ya da düşüş hem %ESIK_YUZDE'den hem ESIK_SATIR'dan büyükse.
+  ESIK_YUZDE: "20"
+  ESIK_SATIR: "5"
+  SAKLAMA_GUN: "84" # 12 hafta
+  PG_BIN: /usr/lib/postgresql/17/bin
+
+jobs:
+  yedek:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: postgresql-client-17 kur (PGDG)
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+          "$PG_BIN/pg_dump" --version
+          "$PG_BIN/psql" --version
+
+      - name: Sırrı doğrula
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_DB_URL:-}" ]; then
+            echo "::error::SUPABASE_DB_URL sırrı tanımlı değil (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          echo "Sır mevcut."
+
+      - name: pg_dump
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          PGCONNECT_TIMEOUT: "20"
+        run: |
+          set -euo pipefail
+          TARIH="$(TZ=Europe/Istanbul date +%F)"
+          DOSYA="yedekler/${TARIH}.sql.gz"
+          echo "TARIH=${TARIH}" >> "$GITHUB_ENV"
+          echo "DOSYA=${DOSYA}" >> "$GITHUB_ENV"
+
+          "$PG_BIN/pg_dump" "$SUPABASE_DB_URL" \
+            --schema=public --no-owner --no-privileges \
+            | gzip -n -9 > "$DOSYA.tmp"
+          mv "$DOSYA.tmp" "$DOSYA"
+
+          # Döküm boş ya da yarım mı? (açık hali yalnızca runner'ın geçici dizininde, kontrol sonrası silinir)
+          ACIK="$RUNNER_TEMP/kontrol.sql"
+          gzip -dc "$DOSYA" > "$ACIK"
+          BOYUT="$(stat -c %s "$ACIK")"
+          if [ "$BOYUT" -lt 1000 ]; then
+            echo "::error::Döküm boş görünüyor (${BOYUT} bayt)."
+            exit 1
+          fi
+          if ! grep -q "PostgreSQL database dump complete" "$ACIK"; then
+            echo "::error::Döküm tamamlanmamış (bitiş işareti yok)."
+            exit 1
+          fi
+          for t in $TABLOLAR; do
+            if ! grep -q "CREATE TABLE public.${t} " "$ACIK"; then
+              echo "::error::Dökümde public.${t} tablosu yok."
+              exit 1
+            fi
+          done
+          rm -f "$ACIK"
+          echo "Döküm: ${DOSYA} ($(stat -c %s "$DOSYA") bayt sıkıştırılmış, ${BOYUT} bayt açık)"
+
+      - name: Satır sayıları ve düşüş kontrolü
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          PGCONNECT_TIMEOUT: "20"
+          DUSUSE_IZIN_VER: ${{ inputs.dususe_izin_ver || false }}
+        run: |
+          set -euo pipefail
+          SORGU=""
+          for t in $TABLOLAR; do
+            if [ -n "$SORGU" ]; then SORGU="${SORGU} union all "; fi
+            SORGU="${SORGU}select '${t}', count(*) from public.${t}"
+          done
+          "$PG_BIN/psql" "$SUPABASE_DB_URL" -X -q -At -F $'\t' -v ON_ERROR_STOP=1 -c "$SORGU" > sayilar.tsv
+
+          jq -Rn --arg tarih "$TARIH" --arg dosya "$(basename "$DOSYA")" '
+            { tarih: $tarih, dosya: $dosya,
+              tablolar: ([inputs | split("\t") | {(.[0]): (.[1] | tonumber)}] | add) }
+          ' < sayilar.tsv > ozet.yeni.json
+          rm -f sayilar.tsv
+          cat ozet.yeni.json
+
+          HATA=0
+          if [ -f yedekler/ozet.json ]; then
+            for t in $TABLOLAR; do
+              case " $KONTROL_DISI " in *" $t "*) continue ;; esac
+              ONCEKI="$(jq -r --arg t "$t" '.tablolar[$t] // empty' yedekler/ozet.json)"
+              SIMDI="$(jq -r --arg t "$t" '.tablolar[$t]' ozet.yeni.json)"
+              [ -z "$ONCEKI" ] && continue
+              DUSUS=$(( ONCEKI - SIMDI ))
+              if [ "$ONCEKI" -gt 0 ] && [ "$SIMDI" -eq 0 ]; then
+                echo "::error::${t}: ${ONCEKI} → 0 satır."
+                HATA=1
+              elif [ "$DUSUS" -ge "$ESIK_SATIR" ] && [ $(( DUSUS * 100 )) -gt $(( ONCEKI * ESIK_YUZDE )) ]; then
+                echo "::error::${t}: ${ONCEKI} → ${SIMDI} satır (%$(( DUSUS * 100 / ONCEKI )) düşüş)."
+                HATA=1
+              fi
+            done
+          else
+            echo "Önceki ozet.json yok; ilk çalıştırma, karşılaştırma atlandı."
+          fi
+
+          if [ "$HATA" -ne 0 ]; then
+            if [ "$DUSUSE_IZIN_VER" = "true" ]; then
+              echo "::warning::Düşüş elle kabul edildi (dususe_izin_ver=true)."
+            else
+              echo "::error::Satır sayısı belirgin azaldı; yedek commit edilmedi. Bilinçli ise Run workflow → dususe_izin_ver ile tekrar çalıştır."
+              exit 1
+            fi
+          fi
+          mv ozet.yeni.json yedekler/ozet.json
+
+      - name: 12 haftadan eski yedekleri sil
+        run: |
+          set -euo pipefail
+          SINIR="$(TZ=Europe/Istanbul date -d "${SAKLAMA_GUN} days ago" +%F)"
+          shopt -s nullglob
+          for f in yedekler/*.sql.gz; do
+            d="$(basename "$f" .sql.gz)"
+            if [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$d" < "$SINIR" ]]; then
+              echo "Siliniyor: $f"
+              git rm -q --ignore-unmatch "$f"
+              rm -f "$f"
+            fi
+          done
+
+      - name: Commit ve push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A yedekler
+          if git diff --cached --quiet; then
+            echo "Değişiklik yok."
+            exit 0
+          fi
+          git commit -q -m "Yedek ${TARIH}"
+          git push -q
