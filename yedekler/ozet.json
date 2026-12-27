@@ -1,11 +1,11 @@
 {
-  "tarih": "2026-12-20",
-  "dosya": "2026-12-20.sql.gz",
+  "tarih": "2026-12-27",
+  "dosya": "2026-12-27.sql.gz",
   "tablolar": {
-    "fps_bildirimleri": 38,
-    "istek_sinirlari": 3,
-    "oyun_istekleri": 26,
-    "tahmin_oylari": 29,
-    "tetikler": 1
+    "fps_bildirimleri": 367,
+    "istek_sinirlari": 367,
+    "oyun_istekleri": 269,
+    "tahmin_oylari": 193,
+    "tetikler": 2
   }
 }
